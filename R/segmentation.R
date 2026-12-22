@@ -78,10 +78,7 @@ charger_segmenter <- function(backbone_path, decoder_path,
     r <- modalites_data[[mod_name]]
     tp <- taille_patch_modalite(mod_name)
     vals <- terra::values(r)  # (H*W, C)
-    C <- ncol(vals)
-    arr <- array(vals, dim = c(tp, tp, C))
-    # (H, W, C) -> (C, H, W)
-    arr <- aperm(arr, c(3, 1, 2))
+    arr <- .valeurs_vers_chw(vals, tp)
     inputs[[mod_name]] <- np$array(arr, dtype = np$float32)
   }
 
@@ -194,10 +191,8 @@ executer_segmentation <- function(segmenter, modalites, aoi,
       tp <- taille_patch_modalite(mod_name, patch_size)
       vals <- terra::values(r)
       vals[is.na(vals)] <- 0
-      C <- ncol(vals)
       # (H*W, C) -> (1, C, H, W)
-      arr <- array(vals, dim = c(tp, tp, C))
-      arr <- aperm(arr, c(3, 1, 2))
+      arr <- .valeurs_vers_chw(vals, tp)
       arr <- array(arr, dim = c(1, dim(arr)))
       inputs[[mod_name]] <- np$array(arr, dtype = np$float32)
     }
@@ -209,13 +204,9 @@ executer_segmentation <- function(segmenter, modalites, aoi,
       device = device_str
     )
 
-    # Extraire classes et probas
-    classes_np <- result$classes[1, , ]   # (H, W) = (250, 250)
-    probas_np <- result$probas[1, , , ]   # (C, H, W)
-
-    # Convertir en matrices R
-    classes_mat <- as.matrix(reticulate::py_to_r(classes_np))
-    probas_arr <- reticulate::py_to_r(probas_np)
+    # Extraire classes et probas (deja convertis en tableaux R par reticulate)
+    classes_mat <- result$classes[1, , ]   # (H, W)
+    probas_arr <- result$probas[1, , , ]   # (C, H, W)
 
     # Proba max par pixel
     n_cls <- dim(probas_arr)[1]
@@ -226,12 +217,13 @@ executer_segmentation <- function(segmenter, modalites, aoi,
     patch_rast_cls <- terra::rast(ext = ext_patch,
                                    nrows = patch_size, ncols = patch_size,
                                    crs = terra::crs(ref))
-    terra::values(patch_rast_cls) <- as.integer(classes_mat)
+    # terra attend les valeurs ligne par ligne, d'ou la transposition
+    terra::values(patch_rast_cls) <- as.integer(t(classes_mat))
 
     patch_rast_prob <- terra::rast(ext = ext_patch,
                                     nrows = patch_size, ncols = patch_size,
                                     crs = terra::crs(ref))
-    terra::values(patch_rast_prob) <- proba_max
+    terra::values(patch_rast_prob) <- as.vector(t(proba_max))
 
     # Merger par proba max (overlap resolution)
     # Crop les rasters de sortie sur l'emprise du patch
@@ -276,10 +268,10 @@ executer_segmentation <- function(segmenter, modalites, aoi,
     if (length(rows) == 0 || length(cols) == 0) next
 
     # Recouper les valeurs si le crop a ete tronque
-    vals_mat_cls <- matrix(vals_cls, nrow = nr, ncol = nc)
-    vals_mat_prob <- matrix(vals_prob, nrow = nr, ncol = nc)
-    vals_cls <- as.vector(vals_mat_cls[valid_rows, valid_cols])
-    vals_prob <- as.vector(vals_mat_prob[valid_rows, valid_cols])
+    vals_mat_cls <- matrix(vals_cls, nrow = nr, ncol = nc, byrow = TRUE)
+    vals_mat_prob <- matrix(vals_prob, nrow = nr, ncol = nc, byrow = TRUE)
+    vals_cls <- as.vector(t(vals_mat_cls[valid_rows, valid_cols, drop = FALSE]))
+    vals_prob <- as.vector(t(vals_mat_prob[valid_rows, valid_cols, drop = FALSE]))
 
     cells <- terra::cellFromRowColCombine(raster_classes, rows, cols)
     raster_classes[cells] <- vals_cls

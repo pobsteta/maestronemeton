@@ -390,10 +390,10 @@ peuvent différer jusqu'à 3 ans. Règles retenues :
 
 Pour rester compatible avec le DataLoader MAESTRO :
 - aerial : `<patch_id>_aerial.tif` (4 bandes float32 normalisées 0..1)
-- dem : `<patch_id>_dem.tif` (2 bandes float32, normalisées zscore par
-  dataset)
+- dem : `<patch_id>_dem.tif` (2 bandes float32, en mètres ; mise à
+  l'échelle au chargement, cf. §5.5)
 - s2 : `<patch_id>_s2.tif` ou `.npy` (10 bandes float32, ou `(T, 10, 6, 6)`
-  pour la série temporelle, normalisées 0..1)
+  pour la série temporelle, réflectances 0-10000)
 - s1_asc / s1_des : `<patch_id>_s1_asc.tif` (2 bandes en dB)
 - label : un fichier global `labels.csv` ou `.parquet` à 3 colonnes
   (`patch_id, class_code (0-12), split`) — split issu du fichier officiel
@@ -529,24 +529,38 @@ Ne **jamais** ré-échantillonner en aléatoire patch-level : cela introduit
 de la fuite spatiale puisque les patches d'une même forêt partagent souvent
 le même peuplement.
 
-### 5.5 Statistiques de normalisation
+### 5.5 Mise à l'échelle des entrées
 
-À calculer une fois sur le split `train` du dataset pré-traité, par canal,
-par modalité, en ignorant les NA et les valeurs hors quantile 1–99 % :
+Le pré-entraînement FLAIR-HUB n'utilise **ni moyenne ni écart-type**
+(`IGNF/MAESTRO`, `maestro/conf/dataset/flair.py` et `maestro/ssl/mim.py`) :
 
-```
-mean[aerial] = [μ_R, μ_G, μ_B, μ_NIR]
-std[aerial]  = [σ_R, σ_G, σ_B, σ_NIR]
-mean[dem]    = [μ_DSM, μ_DTM]
-std[dem]     = [σ_DSM, σ_DTM]
-mean[s2]     = [μ_B02, ..., μ_B12]
-...
-```
+- `aerial` : bandes PIR, R, V, B, valeurs / 255 ;
+- `dem` : DSM et DTM / 1000, puis bande 2 remplacée par 30 × (DSM − DTM) ;
+- `s2` : réflectances 0-10000 / 5000 ;
+- `s1` : ln(rétrodiffusion linéaire) / 5, calculé depuis des dB.
 
-Stocker dans `conf/datasets/pureforest.yaml` (champ `modalities.<m>.norm`).
-Cette normalisation **doit** correspondre à celle utilisée pour le pré-train
-FLAIR-HUB : si écart fort, on observera une chute brutale de la métrique
-de validation au début du fine-tuning. À monitorer.
+Ce format est défini une seule fois, dans `maestro_inference.py`
+(`vers_flairhub()`), et sert à
+l'entraînement comme à l'inférence. Le checkpoint porte
+`contrat_entree = "flairhub"` ; un checkpoint sans ce champ garde l'ancien
+prétraitement et l'ancien calcul. Côté R, `combine_rvb_irc()` reste en R, V, B, PIR (FLAIR et
+NDVI en dépendent) : la conversion a lieu à l'entrée du modèle.
+
+Un dataset préparé avec l'ancien ordre R, V, B, PIR est refusé et doit être
+régénéré. Les mean/std de `normalization.json` ne servent plus qu'au contrôle.
+
+Le même champ active l'architecture du code IGNF : `GroupNorm` après le
+découpage en patchs, encodages de position et de date, orbites S1 encodées
+ensemble. Ces encodages ne sont pas dans le checkpoint : leur absence ne
+provoque aucun avertissement au chargement. Deux approximations assumées :
+
+- dates inconnues, donc 1er juillet pour toutes les modalités
+  (`JOUR_PAR_DEFAUT`), à remplacer si les dates de prise de vue sont ajoutées ;
+- fenêtres Sentinel (60 m) traitées comme si elles couvraient l'emprise
+  aérienne (51,2 m).
+
+La segmentation suit le même contrat (DEM en DSM + DTM) ; les décodeurs
+antérieurs sont refusés et doivent être réentraînés.
 
 ---
 
@@ -862,7 +876,7 @@ publique sur GitHub.
 | Incompatibilité de versions PyTorch / safetensors entre Windows local et Linux Scaleway | Crash au chargement du checkpoint | Bloquer `torch==2.5.x`, `safetensors==0.4.x` dans `requirements.txt`. |
 | Mémoire GPU insuffisante en multi-modal complet (PureForest + Sentinel TS) | OOM en train | Démarrer batch 8 puis ajuster ; activer gradient checkpointing dans MAESTRO si besoin (param Hydra). |
 | Latence STAC Planetary Computer sur 135 k requêtes | Pré-traitement lent (jours) | Batchifier par tuile MGRS, paralléliser sur plusieurs workers, cacher localement, ne signer qu'une fois par scène. |
-| Décalage de normalisation entre pré-train FLAIR-HUB et fine-tune PureForest | Effondrement de précision dès l'epoch 1 | Recalculer mean/std du train PureForest et les coller dans `pureforest.yaml` ; comparer aux stats FLAIR-HUB. |
+| Décalage de normalisation entre pré-train FLAIR-HUB et fine-tune PureForest | Effondrement de précision dès l'epoch 1 | Appliquer le format d'entrée du pré-entraînement (cf. §5.5), sans mean/std. |
 | Bug silencieux des patches non-multiples de `patch_size.mae` | Padding implicite et fuite de signal | Tester unitairement les dimensions au chargement (`assert H % 16 == 0`). |
 | Couverture LiDAR HD partielle 2026 (en cours de complétion) | DSM manquant sur certaines AOI utilisateurs | Fallback explicite RGE ALTI + warning dans `prepare_dem()`. |
 | Perte de blob HF (Windows symlinks cassés) | Échec du téléchargement modèle | `reparer_symlink_hf()` et `_resoudre_chemin_hf()` actuels couvrent le cas, à conserver. |

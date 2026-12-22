@@ -18,9 +18,10 @@ Ce script :
 
   1. Telecharge les metadonnees CSV via `hf_hub_download` (idempotent).
   2. Telecharge les zip imagery-<species> demandes (idempotent — cache HF).
-  3. Pour chaque TIFF dans le zip : reordonne les bandes NRGB -> RGBI,
-     resample 250 -> 256 px, ecrit `patches/<patch_id>/aerial.tif`.
-  4. Calcule mean/std par bande sur le split train.
+  3. Pour chaque TIFF dans le zip : conserve l'ordre PIR, R, V, B
+     (celui du pre-entrainement MAESTRO), resample 250 -> 256 px, ecrit `patches/<patch_id>/aerial.tif`.
+  4. Calcule mean/std par bande sur le split train (controle qualite
+     uniquement, non applique a l'entrainement).
   5. Ecrit `labels.csv`, `splits/{train,validation,test}.txt`, `normalization.json`.
 
 Sortie (compatible `pureforest_dataset.py`) :
@@ -78,7 +79,8 @@ ALL_SPECIES = (
 # Ordre des bandes dans les TIFF PureForest (verifie via rasterio.descriptions
 # sur Quercus_rubra) : Infrared, Red, Green, Blue.
 SOURCE_BAND_ORDER = ("NIR", "R", "G", "B")
-TARGET_BAND_ORDER = ("R", "G", "B", "NIR")
+# MAESTRO FLAIR-HUB attend le meme ordre (cf. IGNF/MAESTRO, flair.py).
+TARGET_BAND_ORDER = ("NIR", "R", "G", "B")
 BAND_REINDEX = [SOURCE_BAND_ORDER.index(b) for b in TARGET_BAND_ORDER]
 
 # Le CSV PureForest utilise "val" ; on normalise vers "validation" pour rester
@@ -148,13 +150,13 @@ def load_patch_metadata(csv_path: Path) -> dict[str, tuple[int, str]]:
     return out
 
 
-def to_chw_rgbi(img: np.ndarray, target_size: int) -> np.ndarray:
-    """(H, W, 4) NRGB uint8 -> (4, target_size, target_size) RGBI float32 [0, 1]."""
+def to_chw_nrgb(img: np.ndarray, target_size: int) -> np.ndarray:
+    """(H, W, 4) NRGB uint8 -> (4, target_size, target_size) NRGB float32 [0, 1]."""
     if img.ndim != 3 or img.shape[-1] != 4:
         raise ValueError(f"Image attendue (H, W, 4), recu {img.shape}")
 
     chw = np.transpose(img, (2, 0, 1))         # (4, H, W) NRGB
-    chw = chw[BAND_REINDEX]                    # (4, H, W) RGBI
+    chw = chw[BAND_REINDEX]                    # (4, H, W) TARGET_BAND_ORDER
 
     if chw.dtype == np.uint8:
         chw = chw.astype(np.float32) / 255.0
@@ -250,7 +252,7 @@ def process_species(species: str, *, hf_cache: Path | None,
                 import tifffile
                 with z.open(entry) as fp:
                     arr = tifffile.imread(io.BytesIO(fp.read()))
-                chw = to_chw_rgbi(arr, target_size=target_size)
+                chw = to_chw_nrgb(arr, target_size=target_size)
             except Exception as e:
                 print(f"  [WARN] {patch_id} skip ({e})", flush=True)
                 continue
@@ -269,6 +271,26 @@ def process_species(species: str, *, hf_cache: Path | None,
           f"{n_existing} existants skippes, {n_unknown} hors metadata",
           flush=True)
     return n_written, n_unknown, n_existing, n_pixels
+
+
+def verrouiller_ordre_bandes(output: Path) -> None:
+    """Inscrit l'ordre des bandes avant toute ecriture de patch.
+
+    Refuse un dossier dont les patches ont ete ecrits dans un autre ordre :
+    ils seraient reutilises tels quels et melanges aux nouveaux.
+    """
+    norm_path = output / "normalization.json"
+    norm = json.loads(norm_path.read_text()) if norm_path.exists() else {}
+    attendu = list(TARGET_BAND_ORDER)
+    if next((output / "patches").glob("*/aerial.tif"), None) is not None:
+        ordre = norm.get("aerial", {}).get("channel_order")
+        if ordre != attendu:
+            raise SystemExit(
+                f"ERREUR: {output} contient des patches aerial en ordre "
+                f"{ordre or 'inconnu'}, attendu {attendu}. Supprimer les "
+                "aerial.tif ou choisir un autre --output.")
+    norm.setdefault("aerial", {})["channel_order"] = attendu
+    norm_path.write_text(json.dumps(norm, indent=2))
 
 
 def write_outputs(output: Path,
@@ -338,6 +360,7 @@ def main() -> int:
     hf_cache = args.cache
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "patches").mkdir(exist_ok=True)
+    verrouiller_ordre_bandes(args.output)
 
     print(f"=== Preparation aerial PureForest -> {args.output} ===")
     print(f"  Cache HF : {hf_cache or '(defaut)'}")

@@ -27,15 +27,15 @@ datasets:
     # Specifications par modalite (cf. fiche HF IGNF/MAESTRO_FLAIR-HUB_base)
     modalities:
       aerial:
-        in_channels: 4         # R, G, B, NIR
+        in_channels: 4         # NIR, R, G, B (ordre FLAIR-HUB)
         image_size: 256        # multiple de patch_size.mae=16
         resolution: 0.2        # m / pixel (resample 250 -> 256, GSD ~0.195 m)
         patch_size:
           mae: 16
-        # mean/std calcules par prepare_pureforest_aerial.py (normalization.json)
+        # valeurs / 255, sans mean/std (cf. IGNF/MAESTRO, flair.py)
 
       dem:
-        in_channels: 2         # DSM, DTM
+        in_channels: 2         # DSM / 1000, 30 * (DSM - DTM) / 1000
         image_size: 256
         resolution: 0.2
         patch_size:

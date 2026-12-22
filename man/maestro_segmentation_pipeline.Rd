@@ -20,7 +20,7 @@ maestro_segmentation_pipeline(
   annees_sentinel = NULL,
   saison = "ete",
   max_scenes_par_annee = 3L,
-  dem_channels = c("SLOPE", "TWI"),
+  dem_channels = c("DSM", "DTM"),
   gpu = FALSE,
   use_flair = FALSE,
   model_flair = "IGNF/FLAIR-INC_rgbi_15cl_resnet34-unet"
@@ -57,7 +57,8 @@ maestro_segmentation_pipeline(
 
 \item{max_scenes_par_annee}{Nombre max de scenes par annee (defaut: 3)}
 
-\item{dem_channels}{Vecteur de 2 noms de canaux DEM (defaut: \code{c("SLOPE", "TWI")})}
+\item{dem_channels}{Canaux DEM. Seul \code{c("DSM", "DTM")} est accepte : ce sont
+les canaux du pre-entrainement MAESTRO.}
 
 \item{gpu}{Utiliser le GPU CUDA (defaut: FALSE)}
 
@@ -78,19 +79,11 @@ forestieres a 0.2m de resolution (classes NDP0, 10 classes).
 }
 \examples{
 \dontrun{
-# Segmentation avec aerial + DEM (pente + TWI)
+# Segmentation avec aerial + DEM (DSM + DTM)
 maestro_segmentation_pipeline(
   "data/aoi.gpkg",
   backbone_path = "models/MAESTRO_pretrain.ckpt",
   decoder_path = "models/segmenter_ndp0_best.pt"
-)
-
-# Avec DSM + DTM classique
-maestro_segmentation_pipeline(
-  "data/aoi.gpkg",
-  backbone_path = "models/MAESTRO_pretrain.ckpt",
-  decoder_path = "models/segmenter_ndp0_best.pt",
-  dem_channels = c("DSM", "DTM")
 )
 }
 }
