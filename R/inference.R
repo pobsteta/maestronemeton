@@ -234,6 +234,20 @@ executer_inference <- function(patches_data, fichiers_modele, n_classes = 13L,
   predictions
 }
 
+#' Convertir des valeurs terra en tableau (C, H, W)
+#'
+#' `terra::values()` range les pixels ligne par ligne, alors que `array()`
+#' remplit d'abord la premiere dimension : il faut lire (W, H, C) puis permuter.
+#'
+#' @param vals Matrice (H*W, C) issue de `terra::values()`
+#' @param n Cote du patch en pixels
+#' @return Tableau (C, H, W)
+#' @keywords internal
+#' @noRd
+.valeurs_vers_chw <- function(vals, n) {
+  aperm(array(vals, dim = c(n, n, ncol(vals))), c(3, 2, 1))
+}
+
 #' Executer l'inference MAESTRO multi-modale sur des patches
 #'
 #' Charge le modele MAESTRO multi-modal et predit la classe d'essence
@@ -349,12 +363,7 @@ executer_inference_multimodal <- function(patches_multimodal, fichiers_modele,
 
       # Empiler les matrices (H*W, C) du batch pour cette modalite
       mod_arrays <- lapply(batch_patches, function(p) {
-        mat <- p[[mod_name]]
-        # Reshape (H*W, C) -> (C, H, W)
-        C <- ncol(mat)
-        arr <- array(mat, dim = c(ps, ps, C))
-        arr <- aperm(arr, c(3, 1, 2))  # (C, H, W)
-        arr
+        .valeurs_vers_chw(p[[mod_name]], ps)
       })
       # Stack en (B, C, H, W)
       batch_4d <- array(

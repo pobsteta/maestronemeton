@@ -2,23 +2,13 @@
 maestro_segmentation.py
 Decodeur de segmentation dense sur les tokens MAESTRO.
 
-Strategie : le backbone MAESTRO (gele) produit des tokens spatiaux.
-On extrait les tokens aerial (15x15 = 225 tokens de dim 768) apres
-l'encoder_inter (qui a fusionne l'info S1/S2/DEM via cross-attention),
-puis un decodeur convolutionnel upsampling les tokens en carte de
-classes a 250x250 px (0.2m de resolution).
+Strategie : le backbone MAESTRO (gele) produit des tokens spatiaux, fusionnes
+entre modalites par encoder_inter. Un decodeur convolutionnel upsample les
+tokens aerial en carte de classes a 0.2m.
 
-Architecture du decodeur :
-  tokens 15x15x768
-  -> ConvTranspose 15->30 (768->384)
-  -> ConvTranspose 30->60 (384->192)
-  -> ConvTranspose 60->125 (192->96)
-  -> ConvTranspose 125->250 (96->48)
-  -> Conv1x1 (48->n_classes)
-
-Les tokens DEM (7x7), S2 (2x2), S1 (2x2) sont interpoles a 15x15
-et ajoutes aux tokens aerial avant le decodeur, pour enrichir la
-feature map avec l'information multi-modale spatialisee.
+Les grilles de tokens sont deduites des entrees (16x16 pour 256 px,
+32x32 pour les patches FLAIR-HUB de 512 px). Celles des autres modalites sont
+interpolees sur la grille aerial et ajoutees avant le decodeur.
 """
 
 import torch
@@ -26,6 +16,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
 from pathlib import Path
+
+from maestro_inference import cote_grille, _contrat, _preparer_inputs
 
 
 # Classes NDP0 (10 classes)
@@ -42,21 +34,11 @@ CLASSES_NDP0 = [
     "Non-foret",       # 9
 ]
 
-# Nombre de tokens spatiaux par modalite (patch 50m)
-TOKENS_GRID = {
-    "aerial": (15, 15),   # 250/16 = 15 (arrondi inf, reste = 10px de bord)
-    "dem":    (7, 7),     # 50/7 = 7 (DEM a 1m, 50px par patch)
-    "s2":     (2, 2),     # 5/2 = 2     (reste = 1px de bord)
-    "s1_asc": (2, 2),     # 5/2 = 2
-    "s1_des": (2, 2),     # 5/2 = 2
-}
-
-
 class SegmentationDecoder(nn.Module):
     """Decodeur convolutionnel pour segmentation dense a partir des tokens MAESTRO.
 
-    Prend les tokens du backbone MAESTRO (15x15x768 pour aerial) et les
-    decode progressivement en carte de segmentation 250x250 pixels.
+    Prend les tokens aerial du backbone MAESTRO et les decode progressivement
+    en carte de segmentation de `target_size` pixels.
     """
 
     def __init__(self, embed_dim=768, n_classes=10, target_size=250):
@@ -73,24 +55,24 @@ class SegmentationDecoder(nn.Module):
         )
 
         # Decodeur par upsampling progressif
-        # 15x15 -> 30x30 -> 60x60 -> 125x125 -> 250x250
+        # Quatre etages x2, puis ajustement a la taille cible
         self.decoder = nn.Sequential(
-            # Stage 1: 15->30
+            # Stage 1
             nn.ConvTranspose2d(embed_dim, 384, kernel_size=4, stride=2, padding=1),
             nn.BatchNorm2d(384),
             nn.GELU(),
 
-            # Stage 2: 30->60
+            # Stage 2
             nn.ConvTranspose2d(384, 192, kernel_size=4, stride=2, padding=1),
             nn.BatchNorm2d(192),
             nn.GELU(),
 
-            # Stage 3: 60->125 (stride=2, kernel=5 pour passer de 60 a 125)
+            # Stage 3
             nn.ConvTranspose2d(192, 96, kernel_size=5, stride=2, padding=1),
             nn.BatchNorm2d(96),
             nn.GELU(),
 
-            # Stage 4: 125->250
+            # Stage 4
             nn.ConvTranspose2d(96, 48, kernel_size=4, stride=2, padding=1),
             nn.BatchNorm2d(48),
             nn.GELU(),
@@ -104,35 +86,30 @@ class SegmentationDecoder(nn.Module):
             nn.Conv2d(48, n_classes, kernel_size=1),
         )
 
-    def forward(self, tokens_aerial, tokens_extra=None):
+    def forward(self, tokens_aerial, tokens_extra=None, target_size=None):
         """
         Args:
-            tokens_aerial: (B, 225, D) tokens aerial apres encoder_inter
+            tokens_aerial: (B, N, D) tokens aerial apres encoder_inter
             tokens_extra: dict optionnel de tokens supplementaires
-                          {"dem": (B, 49, D), "s2": (B, 4, D), ...}
+                          {"dem": (B, N_dem, D), "s2": (B, N_s2, D), ...}
+            target_size: cote de la sortie en pixels (defaut: self.target_size)
 
         Returns:
-            logits: (B, n_classes, 250, 250) logits de segmentation
+            logits: (B, n_classes, target_size, target_size)
         """
         B, N, D = tokens_aerial.shape
 
         # Reshape tokens aerial en feature map 2D
-        h, w = TOKENS_GRID["aerial"]
-        # N peut etre > h*w si le backbone a produit plus de tokens
-        feat = tokens_aerial[:, :h * w, :]  # (B, 225, D)
-        feat = self.token_proj(feat)         # (B, 225, D)
-        feat = feat.reshape(B, h, w, D).permute(0, 3, 1, 2)  # (B, D, 15, 15)
+        h = w = cote_grille(tokens_aerial)
+        feat = self.token_proj(tokens_aerial)
+        feat = feat.reshape(B, h, w, D).permute(0, 3, 1, 2)  # (B, D, h, w)
 
         # Fusionner les tokens des autres modalites par interpolation
         if tokens_extra is not None:
             for mod_name, mod_tokens in tokens_extra.items():
-                if mod_tokens is None or mod_name not in TOKENS_GRID:
-                    continue
-                mh, mw = TOKENS_GRID[mod_name]
-                n_tok = mh * mw
-                mt = mod_tokens[:, :n_tok, :]  # (B, n_tok, D)
-                mt = mt.reshape(B, mh, mw, D).permute(0, 3, 1, 2)  # (B, D, mh, mw)
-                # Interpoler a la taille de la feature map aerial (15x15)
+                mh = mw = cote_grille(mod_tokens)
+                mt = mod_tokens.reshape(B, mh, mw, D).permute(0, 3, 1, 2)  # (B, D, mh, mw)
+                # Interpoler a la taille de la feature map aerial
                 mt = F.interpolate(mt, size=(h, w), mode="bilinear",
                                    align_corners=False)
                 feat = feat + mt  # Addition residuelle
@@ -141,12 +118,13 @@ class SegmentationDecoder(nn.Module):
         x = self.decoder(feat)
 
         # Ajuster a la taille cible exacte (gestion des arrondis ConvTranspose)
-        if x.shape[2] != self.target_size or x.shape[3] != self.target_size:
-            x = F.interpolate(x, size=(self.target_size, self.target_size),
+        cible = target_size or self.target_size
+        if x.shape[2] != cible or x.shape[3] != cible:
+            x = F.interpolate(x, size=(cible, cible),
                               mode="bilinear", align_corners=False)
 
         # Classification pixel
-        logits = self.head(x)  # (B, n_classes, 250, 250)
+        logits = self.head(x)
         return logits
 
 
@@ -167,39 +145,19 @@ class MAESTROSegmenter(nn.Module):
                 param.requires_grad = False
             self.backbone.eval()
 
-    def forward(self, inputs):
+    def forward(self, inputs, target_size=None):
         """
         Args:
             inputs: dict[str, Tensor] des modalites
-                    {"aerial": (B,4,250,250), "dem": (B,2,50,50), ...}
+                    {"aerial": (B,4,256,256), "dem": (B,2,256,256), ...}
+            target_size: cote de la sortie en pixels
 
         Returns:
-            logits: (B, n_classes, 250, 250)
+            logits: (B, n_classes, target_size, target_size)
         """
         # Passer dans le backbone (gele)
         with torch.no_grad():
-            # Recuperer les tokens par modalite AVANT encoder_inter
-            all_tokens = {}
-            for mod_name, x in inputs.items():
-                if mod_name not in self.backbone.model.patch_embed:
-                    continue
-                tokens = self.backbone.model.patch_embed[mod_name](x)
-                enc_name = self.backbone.model._get_encoder_name(mod_name)
-                tokens = self.backbone.model.encoder[enc_name](tokens)
-                all_tokens[mod_name] = tokens
-
-            # Concatener et passer dans encoder_inter
-            concat_tokens = torch.cat(list(all_tokens.values()), dim=1)
-            fused_tokens = self.backbone.model.encoder_inter(concat_tokens)
-
-        # Separer les tokens fusionne par modalite
-        # Les tokens sont concatenes dans l'ordre de all_tokens
-        idx = 0
-        fused_by_mod = {}
-        for mod_name, tokens in all_tokens.items():
-            n_tok = tokens.shape[1]
-            fused_by_mod[mod_name] = fused_tokens[:, idx:idx + n_tok, :]
-            idx += n_tok
+            fused_by_mod = self.backbone.model.tokens_par_modalite(inputs)
 
         # Decoder : tokens aerial + tokens extra
         tokens_aerial = fused_by_mod.get("aerial")
@@ -208,7 +166,7 @@ class MAESTROSegmenter(nn.Module):
 
         tokens_extra = {k: v for k, v in fused_by_mod.items() if k != "aerial"}
 
-        logits = self.decoder(tokens_aerial, tokens_extra)
+        logits = self.decoder(tokens_aerial, tokens_extra, target_size)
         return logits
 
     def train(self, mode=True):
@@ -266,10 +224,8 @@ def predire_segmentation(segmenter, inputs, device="cpu"):
     Returns:
         dict avec 'classes' (ndarray H,W int), 'probas' (ndarray C,H,W float)
     """
-    from maestro_inference import _preparer_inputs
-
     device = torch.device(device)
-    inputs = _preparer_inputs(inputs, device)
+    inputs = _preparer_inputs(inputs, device, _contrat(segmenter.backbone))
 
     segmenter.eval()
     with torch.no_grad():
@@ -301,6 +257,7 @@ def sauvegarder_segmenter(segmenter, path, n_classes=10, classes=None):
         "classes": classes,
         "embed_dim": segmenter.decoder.embed_dim,
         "target_size": segmenter.decoder.target_size,
+        "contrat_entree": _contrat(segmenter.backbone),
     }
     torch.save(checkpoint, path)
     print("  Decodeur sauvegarde: %s" % path)
@@ -322,6 +279,12 @@ def charger_segmenter(backbone, decoder_path, device="cpu",
     device = torch.device(device)
     checkpoint = torch.load(decoder_path, map_location=device,
                             weights_only=False)
+
+    if checkpoint.get("contrat_entree") != _contrat(backbone):
+        raise ValueError(
+            "Decodeur entraine avec un autre calcul du backbone (%s, attendu "
+            "%s). Le reentrainer avec train_segmentation.py."
+            % (checkpoint.get("contrat_entree"), _contrat(backbone)))
 
     n_classes = checkpoint["n_classes"]
     embed_dim = checkpoint.get("embed_dim", 768)

@@ -19,7 +19,7 @@ preparer_donnees_segmentation(
   annees_sentinel = NULL,
   saison = "ete",
   max_scenes_par_annee = 3L,
-  dem_channels = c("SLOPE", "TWI")
+  dem_channels = c("DSM", "DTM")
 )
 }
 \arguments{
@@ -51,9 +51,8 @@ preparer_donnees_segmentation(
 
 \item{max_scenes_par_annee}{Nombre max de scenes par annee}
 
-\item{dem_channels}{Vecteur de noms de canaux DEM parmi
-\code{c("DSM", "DTM", "SLOPE", "ASPECT", "TPI", "TWI")}. Defaut :
-\code{c("SLOPE", "TWI")}.}
+\item{dem_channels}{Canaux DEM. Seul \code{c("DSM", "DTM")} est accepte : ce sont
+les canaux du pre-entrainement MAESTRO.}
 }
 \value{
 Liste avec n_train, n_val, n_skipped

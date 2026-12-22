@@ -101,7 +101,7 @@ generer_rapport <- function(aoi_path,
 #' Generer un rapport de segmentation MAESTRO (HTML ou PDF)
 #'
 #' Compile le template Rmd de segmentation pour produire un rapport complet :
-#' donnees d'entree (RGBI, DEM avec SLOPE/TWI/TPI/ASPECT, Sentinel),
+#' donnees d'entree (RGBI, DEM DSM + DTM, Sentinel),
 #' indices spectraux (NDVI), carte de segmentation NDP0 a 0.2m,
 #' distribution des essences, et analyses topographiques croisees.
 #'
@@ -113,8 +113,8 @@ generer_rapport <- function(aoi_path,
 #' @param output_file Nom du fichier de sortie (optionnel).
 #' @param millesime_ortho Millesime de l'ortho RVB (`NULL` = plus recent).
 #' @param millesime_irc Millesime de l'ortho IRC (`NULL` = plus recent).
-#' @param dem_channels Vecteur de 2 canaux DEM parmi `"DSM"`, `"DTM"`,
-#'   `"SLOPE"`, `"ASPECT"`, `"TPI"`, `"TWI"` (defaut `c("SLOPE", "TWI")`).
+#' @param dem_channels Canaux DEM. Seul `c("DSM", "DTM")` est accepte : ce sont
+#'   les canaux du pre-entrainement MAESTRO.
 #' @param use_s2 Logical. Inclure Sentinel-2 ? (defaut `FALSE`).
 #' @param use_s1 Logical. Inclure Sentinel-1 ? (defaut `FALSE`).
 #' @param date_sentinel Date cible pour Sentinel (`NULL`).
@@ -164,7 +164,7 @@ generer_rapport_segmentation <- function(aoi_path,
                                           output_file = NULL,
                                           millesime_ortho = NULL,
                                           millesime_irc = NULL,
-                                          dem_channels = c("SLOPE", "TWI"),
+                                          dem_channels = c("DSM", "DTM"),
                                           use_s2 = FALSE,
                                           use_s1 = FALSE,
                                           date_sentinel = NULL,

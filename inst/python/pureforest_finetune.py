@@ -146,6 +146,7 @@ def load_pretrained_backbone(checkpoint_path: Path,
         embed_dim=768, encoder_depth=9, inter_depth=3,
         num_heads=12, n_classes=N_CLASSES,
         modalities=mod_config,
+        officiel=True,
     )
 
     # Filtrer les cles backbone (encodeur + patch_embed des modalites demandees)

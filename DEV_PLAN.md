@@ -393,7 +393,7 @@ Pour rester compatible avec le DataLoader MAESTRO :
 - dem : `<patch_id>_dem.tif` (2 bandes float32, en mètres ; mise à
   l'échelle au chargement, cf. §5.5)
 - s2 : `<patch_id>_s2.tif` ou `.npy` (10 bandes float32, ou `(T, 10, 6, 6)`
-  pour la série temporelle, normalisées 0..1)
+  pour la série temporelle, réflectances 0-10000)
 - s1_asc / s1_des : `<patch_id>_s1_asc.tif` (2 bandes en dB)
 - label : un fichier global `labels.csv` ou `.parquet` à 3 colonnes
   (`patch_id, class_code (0-12), split`) — split issu du fichier officiel
@@ -535,17 +535,32 @@ Le pré-entraînement FLAIR-HUB n'utilise **ni moyenne ni écart-type**
 (`IGNF/MAESTRO`, `maestro/conf/dataset/flair.py` et `maestro/ssl/mim.py`) :
 
 - `aerial` : bandes PIR, R, V, B, valeurs / 255 ;
-- `dem` : DSM et DTM / 1000, puis bande 2 remplacée par 30 × (DSM − DTM).
+- `dem` : DSM et DTM / 1000, puis bande 2 remplacée par 30 × (DSM − DTM) ;
+- `s2` : réflectances 0-10000 / 5000 ;
+- `s1` : ln(rétrodiffusion linéaire) / 5, calculé depuis des dB.
 
 Ce format est défini une seule fois, dans `maestro_inference.py`
-(`aerial_rgbi_vers_flairhub()`, `dem_vers_flairhub()`), et sert à
+(`vers_flairhub()`), et sert à
 l'entraînement comme à l'inférence. Le checkpoint porte
 `contrat_entree = "flairhub"` ; un checkpoint sans ce champ garde l'ancien
-prétraitement. Côté R, `combine_rvb_irc()` reste en R, V, B, PIR (FLAIR et
+prétraitement et l'ancien calcul. Côté R, `combine_rvb_irc()` reste en R, V, B, PIR (FLAIR et
 NDVI en dépendent) : la conversion a lieu à l'entrée du modèle.
 
 Un dataset préparé avec l'ancien ordre R, V, B, PIR est refusé et doit être
 régénéré. Les mean/std de `normalization.json` ne servent plus qu'au contrôle.
+
+Le même champ active l'architecture du code IGNF : `GroupNorm` après le
+découpage en patchs, encodages de position et de date, orbites S1 encodées
+ensemble. Ces encodages ne sont pas dans le checkpoint : leur absence ne
+provoque aucun avertissement au chargement. Deux approximations assumées :
+
+- dates inconnues, donc 1er juillet pour toutes les modalités
+  (`JOUR_PAR_DEFAUT`), à remplacer si les dates de prise de vue sont ajoutées ;
+- fenêtres Sentinel (60 m) traitées comme si elles couvraient l'emprise
+  aérienne (51,2 m).
+
+La segmentation suit le même contrat (DEM en DSM + DTM) ; les décodeurs
+antérieurs sont refusés et doivent être réentraînés.
 
 ---
 

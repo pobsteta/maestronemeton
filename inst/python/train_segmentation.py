@@ -29,7 +29,7 @@ from torch.utils.data import Dataset, DataLoader
 sys.path.insert(0, str(Path(__file__).parent))
 
 from maestro_inference import (
-    charger_modele, _normaliser_optique, _normaliser_mnt, MODALITIES
+    charger_modele, _contrat, _preparer_inputs
 )
 from maestro_segmentation import (
     creer_segmenter, sauvegarder_segmenter, CLASSES_NDP0
@@ -45,8 +45,8 @@ class SegmentationDataset(Dataset):
 
     Structure attendue :
         data_dir/
-            aerial/       *.tif (4 bandes, 250x250)
-            dem/          *.tif (2 bandes, 50x50)   [optionnel, 1m]
+            aerial/       *.tif (4 bandes R, V, B, PIR, 0.2m)
+            dem/          *.tif (2 bandes DSM, DTM, 0.2m) [optionnel]
             s2/           *.tif (10 bandes, 5x5)    [optionnel]
             s1_asc/       *.tif (2 bandes, 5x5)     [optionnel]
             s1_des/       *.tif (2 bandes, 5x5)     [optionnel]
@@ -56,9 +56,10 @@ class SegmentationDataset(Dataset):
     """
 
     def __init__(self, data_dir, split="train", modalities=None,
-                 patch_size=250):
+                 patch_size=250, contrat=None):
         self.data_dir = Path(data_dir) / split
         self.patch_size = patch_size
+        self.contrat = contrat
         self.modalities = modalities or ["aerial"]
 
         # Lister les patches disponibles (basé sur aerial/)
@@ -108,18 +109,9 @@ class SegmentationDataset(Dataset):
         with rasterio.open(str(label_path)) as src:
             label = src.read(1).astype(np.int64)  # (H, W)
 
-        # Normalisation
-        for mod in list(inputs.keys()):
-            t = torch.from_numpy(inputs[mod])
-            if mod in ("aerial", "spot"):
-                t = _normaliser_optique(t)
-            elif mod == "dem":
-                t = _normaliser_mnt(t)
-            elif mod.startswith("s1_"):
-                t = _normaliser_mnt(t)
-            elif mod == "s2":
-                t = _normaliser_optique(t, max_val=10000.0)
-            inputs[mod] = t
+        inputs = _preparer_inputs({m: x[None] for m, x in inputs.items()},
+                                  torch.device("cpu"), self.contrat)
+        inputs = {m: t[0] for m, t in inputs.items()}
 
         label = torch.from_numpy(label)
 
@@ -193,7 +185,7 @@ def train_one_epoch(segmenter, dataloader, optimizer, criterion, device,
         labels = labels.to(device)
 
         # Forward
-        logits = segmenter(inputs)  # (B, C, H, W)
+        logits = segmenter(inputs, labels.shape[-1])  # (B, C, H, W)
 
         # Ajuster la taille si necessaire
         if logits.shape[2:] != labels.shape[1:]:
@@ -235,7 +227,7 @@ def evaluate(segmenter, dataloader, criterion, device, n_classes=10):
         inputs = {k: v.to(device) for k, v in inputs.items()}
         labels = labels.to(device)
 
-        logits = segmenter(inputs)
+        logits = segmenter(inputs, labels.shape[-1])
         if logits.shape[2:] != labels.shape[1:]:
             logits = F.interpolate(logits, size=labels.shape[1:],
                                    mode="bilinear", align_corners=False)
@@ -328,9 +320,11 @@ def main():
     # 3. Datasets
     print("\n=== Chargement des donnees ===")
     train_ds = SegmentationDataset(args.data_dir, split="train",
-                                   modalities=modalities)
+                                   modalities=modalities,
+                                   contrat=_contrat(backbone))
     val_ds = SegmentationDataset(args.data_dir, split="val",
-                                 modalities=modalities)
+                                 modalities=modalities,
+                                 contrat=_contrat(backbone))
 
     train_loader = DataLoader(train_ds, batch_size=args.batch_size,
                               shuffle=True, num_workers=args.workers,

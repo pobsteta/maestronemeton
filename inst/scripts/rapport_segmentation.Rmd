@@ -25,7 +25,7 @@ params:
   decoder_path: "segmenter_ndp0_best.pt"
   millesime_ortho: NULL
   millesime_irc: NULL
-  dem_channels: !r c("SLOPE", "TWI")
+  dem_channels: !r c("DSM", "DTM")
   use_s2: FALSE
   use_s1: FALSE
   date_sentinel: NULL

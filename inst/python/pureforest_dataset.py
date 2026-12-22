@@ -10,7 +10,7 @@ Lit la structure produite par `prepare_pureforest_aerial.py` :
     data/pureforest_maestro/
         patches/<patch_id>/aerial.tif   (4, 256, 256) float32 [0, 1], PIR R V B
         patches/<patch_id>/dem.tif      (2, 256, 256) float32   (phase 2)
-        patches/<patch_id>/s2.tif       (10, 6, 6) float32      (phase 3)
+        patches/<patch_id>/s2.tif       (10, 6, 6) float32 0-10000 (phase 3)
         patches/<patch_id>/s1_asc.tif   (2, 6, 6) float32 dB    (phase 3)
         patches/<patch_id>/s1_des.tif   (2, 6, 6) float32 dB    (phase 3)
         splits/{train,val,test}.txt
@@ -40,7 +40,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from maestro_inference import ORDRE_AERIAL_FLAIRHUB, dem_vers_flairhub
+from maestro_inference import ORDRE_AERIAL_FLAIRHUB, vers_flairhub
 
 
 # ---------------------------------------------------------------------------
@@ -134,9 +134,9 @@ class PureForestDataset(Dataset):
         Sous-ensemble de {aerial, dem, s2, s1_asc, s1_des}.
     normalize : bool
         Met les entrees au format du pre-entrainement FLAIR-HUB. L'aerien
-        est deja stocke en PIR, R, V, B entre 0 et 1 ; le DEM (metres) est
-        converti par `dem_vers_flairhub()`. Les mean/std de
-        `normalization.json` ne sont appliques qu'aux modalites Sentinel.
+        est deja stocke en PIR, R, V, B entre 0 et 1 ; DEM (metres), S2
+        (0-10000) et S1 (dB) sont convertis par `vers_flairhub()`. Les
+        mean/std de `normalization.json` ne sont pas appliques.
     """
 
     SUPPORTED_MODS = ("aerial", "dem", "s2", "s1_asc", "s1_des")
@@ -200,16 +200,7 @@ class PureForestDataset(Dataset):
     def _normalize(self, arr: np.ndarray, mod: str) -> np.ndarray:
         if not self.normalize or mod == "aerial":
             return arr
-        if mod == "dem":
-            return dem_vers_flairhub(torch.from_numpy(arr)).numpy()
-        stats = self.norm_stats.get(mod)
-        if stats is None:
-            return arr
-        mean = np.asarray(stats["mean"], dtype=np.float32).reshape(-1, 1, 1)
-        std  = np.asarray(stats["std"],  dtype=np.float32).reshape(-1, 1, 1)
-        if mean.shape[0] != arr.shape[0]:
-            return arr
-        return (arr - mean) / np.maximum(std, 1e-6)
+        return vers_flairhub(mod, torch.from_numpy(arr)).numpy()
 
     def __getitem__(self, idx: int):
         patch_id, label = self.samples[idx]

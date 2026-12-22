@@ -302,7 +302,8 @@ maestro_pipeline <- function(aoi_path = "data/aoi.gpkg",
 #' @param date_sentinel Date cible pour les images Sentinel
 #' @param annees_sentinel Vecteur d'annees pour un composite multi-annuel
 #' @param saison Saison cible pour le composite multitemporel
-#' @param dem_channels Vecteur de 2 noms de canaux DEM (defaut: `c("SLOPE", "TWI")`)
+#' @param dem_channels Canaux DEM. Seul `c("DSM", "DTM")` est accepte : ce sont
+#'   les canaux du pre-entrainement MAESTRO.
 #' @param max_scenes_par_annee Nombre max de scenes par annee (defaut: 3)
 #' @param gpu Utiliser le GPU CUDA (defaut: FALSE)
 #' @param use_flair Logical. Appliquer la contrainte FLAIR feuillus/resineux
@@ -314,19 +315,11 @@ maestro_pipeline <- function(aoi_path = "data/aoi.gpkg",
 #' @export
 #' @examples
 #' \dontrun{
-#' # Segmentation avec aerial + DEM (pente + TWI)
+#' # Segmentation avec aerial + DEM (DSM + DTM)
 #' maestro_segmentation_pipeline(
 #'   "data/aoi.gpkg",
 #'   backbone_path = "models/MAESTRO_pretrain.ckpt",
 #'   decoder_path = "models/segmenter_ndp0_best.pt"
-#' )
-#'
-#' # Avec DSM + DTM classique
-#' maestro_segmentation_pipeline(
-#'   "data/aoi.gpkg",
-#'   backbone_path = "models/MAESTRO_pretrain.ckpt",
-#'   decoder_path = "models/segmenter_ndp0_best.pt",
-#'   dem_channels = c("DSM", "DTM")
 #' )
 #' }
 maestro_segmentation_pipeline <- function(aoi_path = "data/aoi.gpkg",
@@ -344,11 +337,12 @@ maestro_segmentation_pipeline <- function(aoi_path = "data/aoi.gpkg",
                                             annees_sentinel = NULL,
                                             saison = "ete",
                                             max_scenes_par_annee = 3L,
-                                            dem_channels = c("SLOPE", "TWI"),
+                                            dem_channels = c("DSM", "DTM"),
                                             gpu = FALSE,
                                             use_flair = FALSE,
                                             model_flair = "IGNF/FLAIR-INC_rgbi_15cl_resnet34-unet") {
   # --- Validation ---
+  .verifier_dem_maestro(dem_channels)
   if (!file.exists(aoi_path)) {
     stop(sprintf("Fichier AOI introuvable: %s", aoi_path))
   }
@@ -491,9 +485,8 @@ maestro_segmentation_pipeline <- function(aoi_path = "data/aoi.gpkg",
 #' @param annees_sentinel Vecteur d'annees pour composite
 #' @param saison Saison cible
 #' @param max_scenes_par_annee Nombre max de scenes par annee
-#' @param dem_channels Vecteur de noms de canaux DEM parmi
-#'   `c("DSM", "DTM", "SLOPE", "ASPECT", "TPI", "TWI")`. Defaut :
-#'   `c("SLOPE", "TWI")`.
+#' @param dem_channels Canaux DEM. Seul `c("DSM", "DTM")` est accepte : ce sont
+#'   les canaux du pre-entrainement MAESTRO.
 #' @return Liste avec n_train, n_val, n_skipped
 #' @export
 preparer_donnees_segmentation <- function(aoi_path = "data/aoi.gpkg",
@@ -510,7 +503,8 @@ preparer_donnees_segmentation <- function(aoi_path = "data/aoi.gpkg",
                                             annees_sentinel = NULL,
                                             saison = "ete",
                                             max_scenes_par_annee = 3L,
-                                            dem_channels = c("SLOPE", "TWI")) {
+                                            dem_channels = c("DSM", "DTM")) {
+  .verifier_dem_maestro(dem_channels)
   if (!file.exists(aoi_path)) {
     stop(sprintf("Fichier AOI introuvable: %s", aoi_path))
   }
@@ -591,4 +585,15 @@ preparer_donnees_segmentation <- function(aoi_path = "data/aoi.gpkg",
   message("========================================================")
 
   invisible(result)
+}
+
+
+# Le DEM de MAESTRO est pre-entraine sur (DSM, DTM). D'autres canaux (pente,
+# TWI...) n'ont pas de poids correspondants et fausseraient les tokens.
+.verifier_dem_maestro <- function(dem_channels) {
+  if (!identical(as.character(dem_channels), c("DSM", "DTM"))) {
+    stop('MAESTRO attend dem_channels = c("DSM", "DTM"), recu : ',
+         paste(dem_channels, collapse = ", "))
+  }
+  invisible(TRUE)
 }

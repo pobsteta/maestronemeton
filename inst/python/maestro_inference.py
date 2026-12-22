@@ -6,7 +6,7 @@ Appele depuis R via reticulate.
 Le modele MAESTRO est un Masked Autoencoder (MAE) multi-modal pre-entraine
 sur des donnees d'observation de la Terre :
   - aerial : RGBI 0.2m (4 bandes, patch 16x16)
-  - dem    : 2 canaux terrain 1m (ex: SLOPE+TWI, patch 7x7)
+  - dem    : DSM + DTM 0.2m (2 bandes, patch 32x32)
   - spot   : RGB 1.6m (3 bandes, patch 16x16)
   - s1_asc : Sentinel-1 ascending (2 bandes VV+VH, patch 2x2)
   - s1_des : Sentinel-1 descending (2 bandes VV+VH, patch 2x2)
@@ -18,10 +18,12 @@ dans un encodeur cross-modal (encoder_inter).
 Les modalites manquantes sont simplement ignorees (pas de masking actif).
 """
 
+import math
 import types
 import sys
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import numpy as np
 from pathlib import Path
 import json
@@ -61,7 +63,7 @@ ESSENCES_TREESATAI = [
 # Configuration des modalites MAESTRO
 MODALITIES = {
     "aerial": {"in_channels": 4, "patch_size": (16, 16)},
-    "dem":    {"in_channels": 2, "patch_size": (7, 7)},
+    "dem":    {"in_channels": 2, "patch_size": (32, 32)},
     "spot":   {"in_channels": 3, "patch_size": (16, 16)},
     "s1_asc": {"in_channels": 2, "patch_size": (2, 2)},
     "s1_des": {"in_channels": 2, "patch_size": (2, 2)},
@@ -79,6 +81,10 @@ S1_ENCODER_KEY = "s1"
 # Source : IGNF/MAESTRO, maestro/conf/dataset/flair.py et maestro/ssl/mim.py.
 #   aerial : bandes PIR, R, V, B ; valeurs / 255
 #   dem    : bandes DSM, DTM ; valeurs / 1000, puis bande 2 = 30 * (DSM - DTM)
+#   s2     : reflectances (0-10000) / 5000
+#   s1     : ln(retrodiffusion lineaire) / 5, ici calcule depuis des dB
+# Le contrat fixe aussi l'architecture (GroupNorm, encodages de position et de
+# date, encodeur commun aux deux orbites S1) : voir MAESTROModel.
 # Aucune normalisation moyenne / ecart-type. L'entrainement
 # (pureforest_dataset.py) et l'inference passent par les memes fonctions.
 
@@ -108,11 +114,7 @@ def aerial_rgbi_vers_flairhub(img):
 
 
 def config_modalites(modalites, state_dict):
-    """Specs des modalites, avec la taille de patch lue dans les poids.
-
-    Le DEM vaut 32x32 dans le modele FLAIR-HUB (0,2 m) et 7x7 dans la chaine
-    de segmentation (1 m) : la forme des poids tranche.
-    """
+    """Specs des modalites, avec canaux et taille de patch lus dans les poids."""
     config = {}
     for m in modalites:
         if m not in MODALITIES:
@@ -121,8 +123,56 @@ def config_modalites(modalites, state_dict):
         poids = state_dict.get(
             "model.patch_embed.%s.patchify_bands.0.conv.weight" % m)
         if poids is not None:
+            config[m]["in_channels"] = poids.shape[1]
             config[m]["patch_size"] = tuple(poids.shape[-2:])
     return config
+
+
+def vers_flairhub(mod_name, t):
+    """Met une modalite (..., C, H, W) a l'echelle du pre-entrainement."""
+    if mod_name == "aerial":
+        return aerial_rgbi_vers_flairhub(t)
+    if mod_name == "dem":
+        t = dem_vers_flairhub(t)
+    elif mod_name == "s2":
+        t = t / 5000.0
+    elif mod_name.startswith("s1_"):
+        t = t * (math.log(10.0) / 10.0) / 5.0
+    else:
+        raise ValueError("Modalite sans contrat FLAIR-HUB : %s" % mod_name)
+    return torch.nan_to_num(t)
+
+
+# Cote d'un token dans la grille de position officielle (160 cases pour
+# 102,4 m, soit 0,64 m par case)
+CASES_PAR_TOKEN = {"aerial": 5, "dem": 10, "s2": 32, "s1_asc": 32, "s1_des": 32}
+
+DATE_DIM = 8
+# Dates inconnues (ni PureForest ni les mosaiques IGN ne les donnent ici) :
+# toutes les modalites recoivent le 1er juillet, sans ecart a la reference.
+JOUR_PAR_DEFAUT = 182
+
+
+def encodage_position(cases, grille, dim):
+    """Encodage sinus / cosinus 2D officiel, moyenne sur `grille` x `grille`."""
+    n = (dim - DATE_DIM) // 4
+    omega = 1.0 / (10000 ** (torch.arange(n) / (n - 1)))
+    y, x = torch.meshgrid(torch.arange(cases), torch.arange(cases),
+                          indexing="ij")
+    x, y = x[..., None] * omega, y[..., None] * omega
+    enc = torch.cat([x.sin(), x.cos(), y.sin(), y.cos()], dim=-1)
+    enc = enc.permute(2, 0, 1)[None].float()
+    if cases % grille:
+        taille = grille * max(1, round(cases / grille))
+        enc = F.interpolate(enc, (taille, taille), mode="bilinear")
+    enc = F.avg_pool2d(enc, enc.shape[-1] // grille)
+    return enc[0].flatten(1).T                      # (grille^2, dim - DATE_DIM)
+
+
+def encodage_date(jour=JOUR_PAR_DEFAUT):
+    """Encodage de date officiel, ecart a la reference et heure nuls."""
+    a = 2 * math.pi * jour / 365.25
+    return torch.tensor([0., 0., 0., 0., math.sin(a), math.cos(a), 0., 1.])
 
 
 # ---------------------------------------------------------------------------
@@ -139,8 +189,9 @@ class PatchifyBands(nn.Module):
       patchify_bands.0.norm.bias    (embed_dim,)
     """
 
-    def __init__(self, in_channels, embed_dim, patch_size):
+    def __init__(self, in_channels, embed_dim, patch_size, officiel=False):
         super().__init__()
+        self.officiel = officiel
         if isinstance(patch_size, int):
             patch_size = (patch_size, patch_size)
         self.patchify_bands = nn.ModuleList([
@@ -155,6 +206,12 @@ class PatchifyBands(nn.Module):
         # x: (B, C, H, W)
         x = self.patchify_bands[0]["conv"](x)   # (B, D, H', W')
         B, D, H, W = x.shape
+        if self.officiel:
+            # GroupNorm(1) du code IGNF : memes poids qu'un LayerNorm, mais
+            # normalisation sur tout le patch et non token par token
+            norm = self.patchify_bands[0]["norm"]
+            x = F.group_norm(x, 1, norm.weight, norm.bias, norm.eps)
+            return x.flatten(2).transpose(1, 2)  # (B, H'*W', D)
         x = x.permute(0, 2, 3, 1)               # (B, H', W', D)
         x = self.patchify_bands[0]["norm"](x)
         x = x.reshape(B, H * W, D)              # (B, N, D)
@@ -264,8 +321,11 @@ class MAESTROModel(nn.Module):
     """
 
     def __init__(self, embed_dim=768, encoder_depth=9, inter_depth=3,
-                 num_heads=12, mlp_ratio=4.0, modalities=None):
+                 num_heads=12, mlp_ratio=4.0, modalities=None, officiel=False):
+        """`officiel=True` reproduit le calcul du code IGNF/MAESTRO. False
+        conserve l'ancien calcul, pour les checkpoints entraines avec lui."""
         super().__init__()
+        self.officiel = officiel
 
         if modalities is None:
             modalities = MODALITIES
@@ -274,7 +334,7 @@ class MAESTROModel(nn.Module):
         self.patch_embed = nn.ModuleDict()
         for mod_name, cfg in modalities.items():
             self.patch_embed[mod_name] = PatchifyBands(
-                cfg["in_channels"], embed_dim, cfg["patch_size"]
+                cfg["in_channels"], embed_dim, cfg["patch_size"], officiel
             )
 
         # Encodeurs par modalite
@@ -295,6 +355,7 @@ class MAESTROModel(nn.Module):
         )
 
         self._modalities = modalities
+        self._cache_pos = {}
 
     def _get_encoder_name(self, mod_name):
         """Retourne le nom de l'encodeur pour une modalite."""
@@ -314,25 +375,62 @@ class MAESTROModel(nn.Module):
         if isinstance(inputs, torch.Tensor):
             inputs = {"aerial": inputs}
 
-        all_tokens = []
-        for mod_name, x in inputs.items():
-            if mod_name not in self.patch_embed:
-                continue
-            tokens = self.patch_embed[mod_name](x)
-            enc_name = self._get_encoder_name(mod_name)
-            tokens = self.encoder[enc_name](tokens)
-            all_tokens.append(tokens)
+        return torch.cat(list(self.tokens_par_modalite(inputs).values()), dim=1)
 
-        if not all_tokens:
+    def _encodages(self, tokens):
+        """Encodages de position et de date, par modalite."""
+        inconnues = set(tokens) - set(CASES_PAR_TOKEN)
+        if inconnues:
+            raise ValueError("Encodage de position non defini : %s"
+                             % ", ".join(sorted(inconnues)))
+        grilles = {m: cote_grille(t) for m, t in tokens.items()}
+        # Toutes les modalites couvrent la meme emprise : la plus fine
+        # (aerial en pratique) fixe le nombre de cases
+        ref = min(grilles, key=lambda m: CASES_PAR_TOKEN[m])
+        cases = grilles[ref] * CASES_PAR_TOKEN[ref]
+        for m, t in tokens.items():
+            cle = (cases, grilles[m], t.shape[-1])
+            if cle not in self._cache_pos:
+                pos = encodage_position(*cle)
+                date = encodage_date().expand(pos.shape[0], -1)
+                self._cache_pos[cle] = torch.cat([pos, date], dim=-1)
+            tokens[m] = t + self._cache_pos[cle].to(t)
+        return tokens
+
+    def tokens_par_modalite(self, inputs):
+        """dict[str, Tensor (B, N, D)] : tokens apres l'encodeur commun."""
+        tokens = {m: self.patch_embed[m](x) for m, x in inputs.items()
+                  if m in self.patch_embed}
+        if not tokens:
             raise ValueError("Aucune modalite valide fournie")
 
-        # Concatener tous les tokens des modalites presentes
-        x = torch.cat(all_tokens, dim=1)  # (B, N_total, D)
+        if self.officiel:
+            tokens = self._encodages(tokens)
+            # s1_asc et s1_des passent ensemble dans l'encodeur "s1"
+            groupes = {}
+            for m in tokens:
+                groupes.setdefault(self._get_encoder_name(m), []).append(m)
+        else:
+            groupes = {m: [m] for m in tokens}
 
-        # Encodeur cross-modal
-        x = self.encoder_inter(x)
+        ordre, sorties = [], []
+        for mods in groupes.values():
+            enc = self.encoder[self._get_encoder_name(mods[0])]
+            sorties.append(enc(torch.cat([tokens[m] for m in mods], dim=1)))
+            ordre += mods
 
-        return x
+        x = self.encoder_inter(torch.cat(sorties, dim=1))
+        return dict(zip(ordre, x.split([tokens[m].shape[1] for m in ordre],
+                                       dim=1)))
+
+
+def cote_grille(tokens):
+    """Cote de la grille carree de tokens (B, N, D)."""
+    n = tokens.shape[1]
+    cote = math.isqrt(n)
+    if cote * cote != n:
+        raise ValueError("Grille de tokens non carree : %d" % n)
+    return cote
 
 
 class MAESTROClassifier(nn.Module):
@@ -343,7 +441,7 @@ class MAESTROClassifier(nn.Module):
     """
 
     def __init__(self, embed_dim=768, encoder_depth=9, inter_depth=3,
-                 num_heads=12, n_classes=13, modalities=None):
+                 num_heads=12, n_classes=13, modalities=None, officiel=False):
         super().__init__()
 
         self.model = MAESTROModel(
@@ -352,7 +450,9 @@ class MAESTROClassifier(nn.Module):
             inter_depth=inter_depth,
             num_heads=num_heads,
             modalities=modalities,
+            officiel=officiel,
         )
+        self.contrat_entree = CONTRAT_FLAIRHUB if officiel else None
 
         # Tete de classification (mean pooling -> projection)
         self.head = nn.Sequential(
@@ -572,10 +672,10 @@ def charger_modele(chemin_poids, n_classes=13, device="cpu", **kwargs):
     # Selectionner les modalites
     if modalites is None:
         modalites = list(MODALITIES)
-    if has_head:
-        mod_config = config_modalites(modalites, state_dict)
-    else:
-        mod_config = {k: MODALITIES[k] for k in modalites if k in MODALITIES}
+    mod_config = config_modalites(modalites, state_dict)
+    # Un checkpoint fine-tune sans contrat garde l'ancien calcul
+    officiel = not has_head or (
+        checkpoint.get("contrat_entree") == CONTRAT_FLAIRHUB)
     if not mod_config:
         raise ValueError(
             "Aucune modalite valide. Choix: %s" % list(MODALITIES.keys())
@@ -599,6 +699,7 @@ def charger_modele(chemin_poids, n_classes=13, device="cpu", **kwargs):
         num_heads=num_heads,
         n_classes=n_classes,
         modalities=mod_config,
+        officiel=officiel,
     )
 
     if has_head:
@@ -621,16 +722,8 @@ def charger_modele(chemin_poids, n_classes=13, device="cpu", **kwargs):
             prefixes_gardees.append("model.encoder.%s." % enc_name)
 
         prefixes_tuple = tuple(prefixes_gardees)
-        # Filtrer les poids du checkpoint, en excluant les patch_embed
-        # dont la taille ne correspond pas (ex: DEM 32x32 pretrained vs 7x7)
-        model_sd = modele.state_dict()
-        filtered_sd = {}
-        for k, v in state_dict.items():
-            if not k.startswith(prefixes_tuple):
-                continue
-            if k in model_sd and model_sd[k].shape != v.shape:
-                continue  # taille incompatible, sera reinitialise
-            filtered_sd[k] = v
+        filtered_sd = {k: v for k, v in state_dict.items()
+                       if k.startswith(prefixes_tuple)}
 
         print("  Checkpoint: %d cles totales, %d cles utilisees"
               % (len(state_dict), len(filtered_sd)))
@@ -641,20 +734,9 @@ def charger_modele(chemin_poids, n_classes=13, device="cpu", **kwargs):
         # Analyser les cles manquantes
         missing_head = [k for k in missing if k.startswith("head.")]
         missing_other = [k for k in missing if not k.startswith("head.")]
-        # Poids DEM ignores: le patchifier DEM a change de taille
-        # (32x32 pretrained -> 7x7 pour DEM 1m). Le patchifier DEM sera
-        # reinitialise aleatoirement, ce qui est attendu car les canaux
-        # (ex: SLOPE+TWI) different du pretrained (DSM+DTM).
-        missing_dem = [k for k in missing_other
-                       if "patch_embed.dem" in k] if missing_other else []
-        missing_real = [k for k in (missing_other or [])
-                        if "patch_embed.dem" not in k]
-        if missing_dem:
-            print("  [INFO] Patchifier DEM reinitialise "
-                  "(1m/7x7 vs pretrained 0.2m/32x32, %d cles)" % len(missing_dem))
-        if missing_real:
-            print("  [ATTENTION] Cles manquantes (non-head): %d" % len(missing_real))
-            for k in missing_real[:10]:
+        if missing_other:
+            print("  [ATTENTION] Cles manquantes (non-head): %d" % len(missing_other))
+            for k in missing_other[:10]:
                 print("    - %s" % k)
         if missing_head:
             print("  [INFO] Tete de classification non pre-entrainee "
@@ -662,9 +744,6 @@ def charger_modele(chemin_poids, n_classes=13, device="cpu", **kwargs):
         if unexpected:
             print("  [INFO] Cles inattendues (ignorees): %d" % len(unexpected))
 
-    modele.contrat_entree = (
-        checkpoint.get("contrat_entree") if isinstance(checkpoint, dict)
-        else None)
     modele = modele.to(device)
     modele.eval()
     n_params = sum(p.numel() for p in modele.parameters())
@@ -730,6 +809,8 @@ def charger_modele_finetune(chemin_poids, device="cpu", **kwargs):
         num_heads=num_heads,
         n_classes=n_classes,
         modalities=mod_config,
+        # Absent des checkpoints anterieurs : ils gardent l'ancien calcul
+        officiel=checkpoint.get("contrat_entree") == CONTRAT_FLAIRHUB,
     )
 
     # Charger TOUS les poids (backbone + head)
@@ -741,8 +822,6 @@ def charger_modele_finetune(chemin_poids, device="cpu", **kwargs):
     if unexpected:
         print("  [INFO] Cles inattendues (ignorees): %d" % len(unexpected))
 
-    # Absent des checkpoints anterieurs : ils gardent leur ancien pretraitement
-    modele.contrat_entree = checkpoint.get("contrat_entree")
     modele = modele.to(device)
     modele.eval()
     n_params = sum(p.numel() for p in modele.parameters())
@@ -809,17 +888,16 @@ def _preparer_inputs(donnees, device, contrat=None):
             t = data.float()
 
         # Si (H, W, C) -> (C, H, W)
-        if t.dim() == 3 and t.shape[-1] <= 10:
+        n_can = MODALITIES.get(mod_name, {}).get("in_channels")
+        if t.dim() == 3 and t.shape[0] != n_can and t.shape[-1] == n_can:
             t = t.permute(2, 0, 1)
         # Si (C, H, W) -> (1, C, H, W)
         if t.dim() == 3:
             t = t.unsqueeze(0)
 
         # Normalisation selon la modalite
-        if contrat == CONTRAT_FLAIRHUB and mod_name == "aerial":
-            t = aerial_rgbi_vers_flairhub(t)
-        elif contrat == CONTRAT_FLAIRHUB and mod_name == "dem":
-            t = torch.nan_to_num(dem_vers_flairhub(t))
+        if contrat == CONTRAT_FLAIRHUB:
+            t = vers_flairhub(mod_name, t)
         elif mod_name in ("aerial", "spot"):
             t = _normaliser_optique(t)
         elif mod_name == "dem":
