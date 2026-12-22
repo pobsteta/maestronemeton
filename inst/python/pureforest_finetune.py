@@ -58,7 +58,8 @@ from torch.utils.data import DataLoader
 # Architecture MAESTRO
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from maestro_inference import (
-    MAESTROClassifier, MODALITIES, S1_ENCODER_KEY,
+    CONTRAT_FLAIRHUB, MAESTROClassifier, MODALITIES, S1_ENCODER_KEY,
+    config_modalites,
     _install_maestro_stubs, _resoudre_chemin_hf,
 )
 from pureforest_dataset import (
@@ -120,17 +121,6 @@ def load_pretrained_backbone(checkpoint_path: Path,
                               modalities: list[str],
                               device: torch.device) -> MAESTROClassifier:
     """Construit MAESTROClassifier et charge les poids du backbone uniquement."""
-    mod_config = {m: MODALITIES[m] for m in modalities if m in MODALITIES}
-    if not mod_config:
-        raise ValueError(f"Aucune modalite valide dans {modalities}. "
-                          f"Choix : {list(MODALITIES)}")
-
-    model = MAESTROClassifier(
-        embed_dim=768, encoder_depth=9, inter_depth=3,
-        num_heads=12, n_classes=N_CLASSES,
-        modalities=mod_config,
-    )
-
     chemin = Path(checkpoint_path)
     if chemin.suffix == ".safetensors":
         from safetensors.torch import load_file
@@ -146,6 +136,17 @@ def load_pretrained_backbone(checkpoint_path: Path,
                                     ckpt.get("model", ckpt))
         else:
             state_dict = ckpt
+
+    # Taille de patch lue dans les poids (DEM 32x32 a 0,2 m)
+    mod_config = config_modalites(modalities, state_dict)
+    if not mod_config:
+        raise ValueError(f"Aucune modalite valide dans {modalities}. "
+                          f"Choix : {list(MODALITIES)}")
+    model = MAESTROClassifier(
+        embed_dim=768, encoder_depth=9, inter_depth=3,
+        num_heads=12, n_classes=N_CLASSES,
+        modalities=mod_config,
+    )
 
     # Filtrer les cles backbone (encodeur + patch_embed des modalites demandees)
     prefixes = ["model.encoder_inter."]
@@ -296,6 +297,7 @@ def save_checkpoint(model, output_path: Path, *, epoch: int, val_acc: float,
         "classes":      list(PUREFOREST_CLASSES),
         "modalites":    list(modalities),
         "dataset":      "pureforest",
+        "contrat_entree": CONTRAT_FLAIRHUB,
     }
     if extra:
         payload.update(extra)

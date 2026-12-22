@@ -74,6 +74,58 @@ S1_ENCODER_KEY = "s1"
 
 
 # ---------------------------------------------------------------------------
+# Contrat d'entree du pre-entrainement FLAIR-HUB
+# ---------------------------------------------------------------------------
+# Source : IGNF/MAESTRO, maestro/conf/dataset/flair.py et maestro/ssl/mim.py.
+#   aerial : bandes PIR, R, V, B ; valeurs / 255
+#   dem    : bandes DSM, DTM ; valeurs / 1000, puis bande 2 = 30 * (DSM - DTM)
+# Aucune normalisation moyenne / ecart-type. L'entrainement
+# (pureforest_dataset.py) et l'inference passent par les memes fonctions.
+
+CONTRAT_FLAIRHUB = "flairhub"
+ORDRE_AERIAL_FLAIRHUB = ("NIR", "R", "G", "B")
+ORDRE_AERIAL_R = ("R", "G", "B", "NIR")   # sortie de combine_rvb_irc()
+
+
+def dem_vers_flairhub(dem):
+    """(..., 2, H, W) DSM/DTM en metres -> echelle du pre-entrainement."""
+    if dem.shape[-3] != 2:
+        raise ValueError("DEM attendu a 2 bandes (DSM, DTM), recu %d"
+                         % dem.shape[-3])
+    dsm = dem[..., 0:1, :, :] / 1000.0
+    dtm = dem[..., 1:2, :, :] / 1000.0
+    return torch.cat([dsm, 30.0 * (dsm - dtm)], dim=-3)
+
+
+def aerial_rgbi_vers_flairhub(img):
+    """(..., 4, H, W) R, V, B, PIR en 0-255 ou 0-1 -> PIR, R, V, B en 0-1."""
+    if img.shape[-3] != 4:
+        raise ValueError("Image aerienne attendue a 4 bandes, recu %d"
+                         % img.shape[-3])
+    img = _normaliser_optique(torch.nan_to_num(img))
+    idx = [ORDRE_AERIAL_R.index(b) for b in ORDRE_AERIAL_FLAIRHUB]
+    return img[..., idx, :, :]
+
+
+def config_modalites(modalites, state_dict):
+    """Specs des modalites, avec la taille de patch lue dans les poids.
+
+    Le DEM vaut 32x32 dans le modele FLAIR-HUB (0,2 m) et 7x7 dans la chaine
+    de segmentation (1 m) : la forme des poids tranche.
+    """
+    config = {}
+    for m in modalites:
+        if m not in MODALITIES:
+            continue
+        config[m] = dict(MODALITIES[m])
+        poids = state_dict.get(
+            "model.patch_embed.%s.patchify_bands.0.conv.weight" % m)
+        if poids is not None:
+            config[m]["patch_size"] = tuple(poids.shape[-2:])
+    return config
+
+
+# ---------------------------------------------------------------------------
 # Architecture MAESTRO (conforme au checkpoint IGNF)
 # ---------------------------------------------------------------------------
 
@@ -509,15 +561,25 @@ def charger_modele(chemin_poids, n_classes=13, device="cpu", **kwargs):
     inter_depth = 3
     num_heads = 12
 
+    # Charger les poids
+    checkpoint = _load_checkpoint_file(chemin, device)
+    state_dict = _extract_state_dict(checkpoint)
+
+    # Detecter si le checkpoint contient deja la tete de classification
+    # (= checkpoint fine-tune complet) ou seulement les encodeurs (= pre-train MAE)
+    has_head = any(k.startswith("head.") for k in state_dict)
+
     # Selectionner les modalites
     if modalites is None:
-        mod_config = dict(MODALITIES)
+        modalites = list(MODALITIES)
+    if has_head:
+        mod_config = config_modalites(modalites, state_dict)
     else:
         mod_config = {k: MODALITIES[k] for k in modalites if k in MODALITIES}
-        if not mod_config:
-            raise ValueError(
-                "Aucune modalite valide. Choix: %s" % list(MODALITIES.keys())
-            )
+    if not mod_config:
+        raise ValueError(
+            "Aucune modalite valide. Choix: %s" % list(MODALITIES.keys())
+        )
 
     mod_names = list(mod_config.keys())
     print("  Architecture: MAESTRO medium (embed_dim=%d, encoder=%d layers, "
@@ -538,14 +600,6 @@ def charger_modele(chemin_poids, n_classes=13, device="cpu", **kwargs):
         n_classes=n_classes,
         modalities=mod_config,
     )
-
-    # Charger les poids
-    checkpoint = _load_checkpoint_file(chemin, device)
-    state_dict = _extract_state_dict(checkpoint)
-
-    # Detecter si le checkpoint contient deja la tete de classification
-    # (= checkpoint fine-tune complet) ou seulement les encodeurs (= pre-train MAE)
-    has_head = any(k.startswith("head.") for k in state_dict)
 
     if has_head:
         # Checkpoint fine-tune: charger tout (tete incluse)
@@ -608,6 +662,9 @@ def charger_modele(chemin_poids, n_classes=13, device="cpu", **kwargs):
         if unexpected:
             print("  [INFO] Cles inattendues (ignorees): %d" % len(unexpected))
 
+    modele.contrat_entree = (
+        checkpoint.get("contrat_entree") if isinstance(checkpoint, dict)
+        else None)
     modele = modele.to(device)
     modele.eval()
     n_params = sum(p.numel() for p in modele.parameters())
@@ -656,7 +713,7 @@ def charger_modele_finetune(chemin_poids, device="cpu", **kwargs):
     inter_depth = 3
     num_heads = 12
 
-    mod_config = {k: MODALITIES[k] for k in modalites if k in MODALITIES}
+    mod_config = config_modalites(modalites, state_dict)
     if not mod_config:
         raise ValueError(
             "Aucune modalite valide. Choix: %s" % list(MODALITIES.keys())
@@ -684,6 +741,8 @@ def charger_modele_finetune(chemin_poids, device="cpu", **kwargs):
     if unexpected:
         print("  [INFO] Cles inattendues (ignorees): %d" % len(unexpected))
 
+    # Absent des checkpoints anterieurs : ils gardent leur ancien pretraitement
+    modele.contrat_entree = checkpoint.get("contrat_entree")
     modele = modele.to(device)
     modele.eval()
     n_params = sum(p.numel() for p in modele.parameters())
@@ -721,7 +780,7 @@ def _normaliser_mnt(mnt):
     return torch.zeros_like(mnt)
 
 
-def _preparer_inputs(donnees, device):
+def _preparer_inputs(donnees, device, contrat=None):
     """
     Prepare les inputs multi-modaux pour le modele.
 
@@ -729,12 +788,18 @@ def _preparer_inputs(donnees, device):
         donnees: dict de numpy arrays ou tenseurs par modalite.
                  Ex: {"aerial": (B,4,H,W), "dem": (B,2,H,W)}
                  Ou un seul array (B,C,H,W) pour aerial seul.
+                 `aerial` est toujours fourni en R, V, B, PIR.
+        contrat: `modele.contrat_entree`. "flairhub" applique le format du
+                 pre-entrainement ; None conserve l'ancien pretraitement.
 
     Returns:
         dict[str, Tensor] normalise et sur le bon device.
     """
     if isinstance(donnees, (np.ndarray, torch.Tensor)):
         donnees = {"aerial": donnees}
+
+    if contrat not in (None, CONTRAT_FLAIRHUB):
+        raise ValueError("Contrat d'entree inconnu : %s" % contrat)
 
     inputs = {}
     for mod_name, data in donnees.items():
@@ -751,7 +816,11 @@ def _preparer_inputs(donnees, device):
             t = t.unsqueeze(0)
 
         # Normalisation selon la modalite
-        if mod_name in ("aerial", "spot"):
+        if contrat == CONTRAT_FLAIRHUB and mod_name == "aerial":
+            t = aerial_rgbi_vers_flairhub(t)
+        elif contrat == CONTRAT_FLAIRHUB and mod_name == "dem":
+            t = torch.nan_to_num(dem_vers_flairhub(t))
+        elif mod_name in ("aerial", "spot"):
             t = _normaliser_optique(t)
         elif mod_name == "dem":
             t = _normaliser_mnt(t)
@@ -767,6 +836,10 @@ def _preparer_inputs(donnees, device):
     return inputs
 
 
+def _contrat(modele):
+    return getattr(modele, "contrat_entree", None)
+
+
 def predire_patch(modele, image_np, device="cpu"):
     """
     Predit l'essence forestiere pour un patch d'image.
@@ -780,7 +853,7 @@ def predire_patch(modele, image_np, device="cpu"):
         dict avec 'classe' (int), 'essence' (str), 'probabilites' (array)
     """
     device = torch.device(device)
-    inputs = _preparer_inputs(image_np, device)
+    inputs = _preparer_inputs(image_np, device, _contrat(modele))
 
     with torch.no_grad():
         logits = modele(inputs)
@@ -812,7 +885,7 @@ def predire_multimodal(modele, donnees, device="cpu"):
         dict avec 'classes' (list), 'essences' (list), 'probabilites' (array)
     """
     device = torch.device(device)
-    inputs = _preparer_inputs(donnees, device)
+    inputs = _preparer_inputs(donnees, device, _contrat(modele))
 
     with torch.no_grad():
         logits = modele(inputs)
@@ -848,7 +921,7 @@ def predire_batch(modele, images_np, device="cpu"):
         Liste de predictions (codes de classes)
     """
     device = torch.device(device)
-    inputs = _preparer_inputs(images_np, device)
+    inputs = _preparer_inputs(images_np, device, _contrat(modele))
 
     with torch.no_grad():
         logits = modele(inputs)
@@ -891,25 +964,18 @@ def predire_batch_from_values(modele, values_np, patch_h=256, patch_w=256,
     # Si 6 bandes -> aerial RGBI + DEM (2 bandes DSM+DTM)
     if C <= 4:
         inputs = {"aerial": torch.from_numpy(arr)}
-        inputs["aerial"] = _normaliser_optique(inputs["aerial"])
     elif C == 5:
         # 4 RGBI + 1 MNT -> on duplique le MNT pour avoir 2 canaux DEM
         aerial = torch.from_numpy(arr[:, :4])
         dem_1ch = torch.from_numpy(arr[:, 4:5])
         dem = torch.cat([dem_1ch, dem_1ch], dim=1)  # (B, 2, H, W)
-        inputs = {
-            "aerial": _normaliser_optique(aerial),
-            "dem": _normaliser_mnt(dem),
-        }
+        inputs = {"aerial": aerial, "dem": dem}
     elif C >= 6:
         aerial = torch.from_numpy(arr[:, :4])
         dem = torch.from_numpy(arr[:, 4:6])
-        inputs = {
-            "aerial": _normaliser_optique(aerial),
-            "dem": _normaliser_mnt(dem),
-        }
+        inputs = {"aerial": aerial, "dem": dem}
 
-    inputs = {k: v.to(device_t) for k, v in inputs.items()}
+    inputs = _preparer_inputs(inputs, device_t, _contrat(modele))
 
     with torch.no_grad():
         logits = modele(inputs)

@@ -8,7 +8,7 @@ sur le dataset PureForest (mono-label, 13 classes d'essences forestieres).
 Lit la structure produite par `prepare_pureforest_aerial.py` :
 
     data/pureforest_maestro/
-        patches/<patch_id>/aerial.tif   (4, 256, 256) float32 [0, 1]
+        patches/<patch_id>/aerial.tif   (4, 256, 256) float32 [0, 1], PIR R V B
         patches/<patch_id>/dem.tif      (2, 256, 256) float32   (phase 2)
         patches/<patch_id>/s2.tif       (10, 6, 6) float32      (phase 3)
         patches/<patch_id>/s1_asc.tif   (2, 6, 6) float32 dB    (phase 3)
@@ -39,6 +39,8 @@ from typing import Iterable
 import numpy as np
 import torch
 from torch.utils.data import Dataset
+
+from maestro_inference import ORDRE_AERIAL_FLAIRHUB, dem_vers_flairhub
 
 
 # ---------------------------------------------------------------------------
@@ -131,7 +133,10 @@ class PureForestDataset(Dataset):
     modalities : list[str]
         Sous-ensemble de {aerial, dem, s2, s1_asc, s1_des}.
     normalize : bool
-        Applique mean/std de `normalization.json` si disponible.
+        Met les entrees au format du pre-entrainement FLAIR-HUB. L'aerien
+        est deja stocke en PIR, R, V, B entre 0 et 1 ; le DEM (metres) est
+        converti par `dem_vers_flairhub()`. Les mean/std de
+        `normalization.json` ne sont appliques qu'aux modalites Sentinel.
     """
 
     SUPPORTED_MODS = ("aerial", "dem", "s2", "s1_asc", "s1_des")
@@ -163,8 +168,14 @@ class PureForestDataset(Dataset):
 
         self.samples = [(str(r["patch_id"]), int(r["label"])) for r in rows]
 
-        # Charger les stats de normalisation si dispo
         self.norm_stats = _load_normalization(self.root)
+        if "aerial" in self.modalities:
+            ordre = self.norm_stats.get("aerial", {}).get("channel_order")
+            if ordre != list(ORDRE_AERIAL_FLAIRHUB):
+                raise RuntimeError(
+                    f"Ordre des bandes aerial : {ordre}, attendu "
+                    f"{list(ORDRE_AERIAL_FLAIRHUB)}. Regenerer le dataset dans "
+                    "un dossier vide avec prepare_pureforest_aerial.py.")
 
         print(f"  PureForest[{split}] : {len(self.samples)} patches, "
               f"modalites={self.modalities}, normalize={self.normalize}")
@@ -187,8 +198,10 @@ class PureForestDataset(Dataset):
         return _read_tif_chw(path)
 
     def _normalize(self, arr: np.ndarray, mod: str) -> np.ndarray:
-        if not self.normalize:
+        if not self.normalize or mod == "aerial":
             return arr
+        if mod == "dem":
+            return dem_vers_flairhub(torch.from_numpy(arr)).numpy()
         stats = self.norm_stats.get(mod)
         if stats is None:
             return arr
