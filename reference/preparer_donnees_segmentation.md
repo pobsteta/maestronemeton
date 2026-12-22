@@ -21,7 +21,7 @@ preparer_donnees_segmentation(
   annees_sentinel = NULL,
   saison = "ete",
   max_scenes_par_annee = 3L,
-  dem_channels = c("SLOPE", "TWI")
+  dem_channels = c("DSM", "DTM")
 )
 ```
 
@@ -85,9 +85,8 @@ preparer_donnees_segmentation(
 
 - dem_channels:
 
-  Vecteur de noms de canaux DEM parmi
-  `c("DSM", "DTM", "SLOPE", "ASPECT", "TPI", "TWI")`. Defaut :
-  `c("SLOPE", "TWI")`.
+  Canaux DEM. Seul `c("DSM", "DTM")` est accepte : ce sont les canaux du
+  pre-entrainement MAESTRO.
 
 ## Value
 

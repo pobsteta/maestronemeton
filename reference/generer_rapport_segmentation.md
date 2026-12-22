@@ -1,9 +1,9 @@
 # Generer un rapport de segmentation MAESTRO (HTML ou PDF)
 
 Compile le template Rmd de segmentation pour produire un rapport complet
-: donnees d'entree (RGBI, DEM avec SLOPE/TWI/TPI/ASPECT, Sentinel),
-indices spectraux (NDVI), carte de segmentation NDP0 a 0.2m,
-distribution des essences, et analyses topographiques croisees.
+: donnees d'entree (RGBI, DEM DSM + DTM, Sentinel), indices spectraux
+(NDVI), carte de segmentation NDP0 a 0.2m, distribution des essences, et
+analyses topographiques croisees.
 
 ## Usage
 
@@ -17,7 +17,7 @@ generer_rapport_segmentation(
   output_file = NULL,
   millesime_ortho = NULL,
   millesime_irc = NULL,
-  dem_channels = c("SLOPE", "TWI"),
+  dem_channels = c("DSM", "DTM"),
   use_s2 = FALSE,
   use_s1 = FALSE,
   date_sentinel = NULL,
@@ -65,8 +65,8 @@ generer_rapport_segmentation(
 
 - dem_channels:
 
-  Vecteur de 2 canaux DEM parmi `"DSM"`, `"DTM"`, `"SLOPE"`, `"ASPECT"`,
-  `"TPI"`, `"TWI"` (defaut `c("SLOPE", "TWI")`).
+  Canaux DEM. Seul `c("DSM", "DTM")` est accepte : ce sont les canaux du
+  pre-entrainement MAESTRO.
 
 - use_s2:
 

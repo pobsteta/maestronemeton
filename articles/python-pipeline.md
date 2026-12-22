@@ -103,7 +103,7 @@ Telechargement et patchification depuis le dataset Hugging Face
 `IGNF/PureForest` :
 
 ``` bash
-# Modalite aerial : RGBI 4 bandes a 0,2 m
+# Modalite aerial : 4 bandes (PIR, R, V, B) a 0,2 m
 python inst/python/prepare_pureforest_aerial.py \
     --output-dir data/pureforest \
     --domain D000_FRA  # ou subset specifique
